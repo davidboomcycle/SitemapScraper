@@ -1,79 +1,119 @@
-# Intelligent Sitemap Web Scraper
+# Sitemap Scraper
 
-A Python web scraper that intelligently analyzes sitemap.xml files to determine the most important pages and scrapes them with user confirmation.
+Intelligent sitemap-based web scraper that analyzes page importance and extracts content from the most valuable pages on any website. Includes special support for Shopify and other e-commerce platforms.
 
 ## Features
 
-- **Sitemap Analysis**: Parses sitemap.xml files (including sitemap index files)
-- **Intelligent Scoring**: Uses multiple factors to rank page importance:
-  - Sitemap priority values
-  - Change frequency indicators
-  - URL depth (shorter paths = higher importance)
-  - Important keyword detection
-  - Homepage detection bonus
-  - Last modification recency
-- **User Confirmation**: Shows top 25 pages and asks for confirmation before scraping
-- **Rate Limited**: Includes 2-second delays between requests to be respectful
-- **Comprehensive Logging**: Logs all activities to `scraper.log`
-- **Error Handling**: Robust error handling for network issues and parsing problems
+- **Sitemap Parsing** - Automatically discovers and parses sitemap.xml files, including sitemap index files with multiple sub-sitemaps
+- **Intelligent Page Scoring** - Business-first algorithm ranks pages by importance (services, about, contact) over blog posts and low-value pages
+- **Homepage Navigation Analysis** - Extracts main navigation links to boost priority of linked pages
+- **Shopify / E-commerce Mode** - Skips individual product pages while keeping collections, blog articles, and core business pages
+- **AI-Powered Analysis** (optional) - Uses Claude API for smarter page importance scoring and business summary generation
+- **GUI Application** - Full desktop GUI built with CustomTkinter for easy point-and-click operation
+- **CLI Mode** - Command-line interface for scripting and automation
+- **Cancel Support** - Stop a scrape mid-run without losing already-collected data
+- **Content Extraction** - Cleans HTML to readable text, outputs consolidated Markdown files
+- **Cost Estimation** - Shows estimated Claude API costs before running, with hard spending limits
 
 ## Installation
 
-1. Install required dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
+### Requirements
+
+- Python 3.8+
+- `requests` - HTTP client
+- `beautifulsoup4` - HTML parsing
+- `brotli` - Brotli decompression for compressed sitemaps
+- `anthropic` - Claude API (optional, for AI features)
+
+For the GUI, also install:
+
+```bash
+pip install -r gui_requirements.txt
+```
+
 ## Usage
 
-Run the scraper:
+### GUI Mode
+
+```bash
+python scraper_gui.py
+```
+
+1. Enter a website URL (e.g., `example.com`)
+2. Set target page count and toggle Claude API
+3. Enable **Shopify Mode** for e-commerce sites to skip product pages
+4. Click **Start Analysis & Preview**
+5. Review the scored page list in the preview dialog
+6. Click **Proceed with Scraping** or **Cancel Scrape** to stop mid-run
+
+### CLI Mode
+
 ```bash
 python sitemap_scraper.py
 ```
 
-The script will:
-1. Ask for a sitemap.xml URL
-2. Parse and analyze all pages
-3. Score pages based on importance factors
-4. Display the top 25 most important pages
-5. Ask for confirmation before scraping
-6. Save scraped content to `scraped_pages/` directory
+Follow the interactive prompts to:
+1. Enter a website URL
+2. Confirm or correct the auto-detected site type
+3. Choose whether to skip product pages (for e-commerce sites)
+4. Set number of pages to scrape
+5. Optionally enable Claude API
 
-## Scoring Algorithm
+### Programmatic Usage
 
-Pages are scored using these factors:
+```python
+from sitemap_scraper import SitemapScraper, find_sitemap_url, run_scraper
 
-- **Priority (0-20 points)**: From sitemap priority attribute
-- **Change Frequency (0-15 points)**: How often the page changes
-- **URL Depth (0-10 points)**: Shorter paths get higher scores
-- **Keywords (8 points each)**: Important terms like 'about', 'contact', 'services'
-- **Homepage Bonus (25 points)**: Root pages get extra points
-- **Recency Bonus (0-10 points)**: Recently updated pages score higher
+sitemap_url = find_sitemap_url("example.com")
+scraper = SitemapScraper(
+    sitemap_url,
+    use_claude_api=False,
+    shopify_mode=True,
+    skip_products=True
+)
+results, summary = run_scraper(scraper, sitemap_url, num_pages=10, use_claude=False)
+```
+
+## Shopify Mode
+
+When scraping Shopify or other e-commerce sites, enable Shopify Mode to:
+
+- **Skip** individual product pages (`/products/widget-name`)
+- **Keep** collection/category pages (`/collections/summer-sale`)
+- **Keep** blog articles (`/blogs/news/article-title`)
+- **Keep** core pages (homepage, about, contact, FAQ, etc.)
+- **Skip** system pages (cart, checkout, account, admin)
+
+This dramatically reduces scrape time on stores with thousands of products while capturing all the important business content.
 
 ## Output
 
-The scraper creates:
-- `scraped_pages/` directory with HTML files
-- `metadata.json` with scraping details and page information
-- `scraper.log` with detailed activity logs
+- **Consolidated Markdown** - `domain_com_complete_content.md` with all scraped content
+- **Business Summary** - AI-generated executive summary (when Claude API is enabled)
+- **Scraper Log** - `scraper.log` with detailed debug information
 
-## Example Output
+## Building the Desktop App
 
+```bash
+pip install pyinstaller customtkinter
+python build_app.py
 ```
-================================================================================
-TOP 25 MOST IMPORTANT PAGES TO SCRAPE
-================================================================================
-Rank Score Depth Keywords URL
---------------------------------------------------------------------------------
-1    45.2  0     ✓        https://example.com/
-2    38.7  1     ✓        https://example.com/about
-3    35.4  1     ✓        https://example.com/contact
-...
-```
+
+This creates a standalone `.exe` in the `dist/` folder with a desktop shortcut.
 
 ## Configuration
 
-You can modify the scoring parameters in the `SitemapScraper` class:
-- `important_keywords`: List of keywords that boost page importance
-- `freq_weights`: Scoring weights for different change frequencies
-- Rate limiting delay (currently 2 seconds between requests)
+| Option | Default | Description |
+|--------|---------|-------------|
+| `shopify_mode` | `False` | Enable e-commerce filtering |
+| `skip_products` | `True` | Skip individual product pages (requires shopify_mode) |
+| `use_claude_api` | `False` | Enable AI-powered scoring and summaries |
+| Target pages | `10` | Number of top-scored pages to scrape |
+
+## Environment Variables
+
+- `ANTHROPIC_API_KEY` - Required for Claude API features

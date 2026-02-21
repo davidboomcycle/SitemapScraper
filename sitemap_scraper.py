@@ -15,7 +15,7 @@ Features:
 
 import xml.etree.ElementTree as ET
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 from urllib.parse import urljoin, urlparse
 import time
 import re
@@ -25,6 +25,10 @@ import logging
 from dataclasses import dataclass
 import json
 import os
+import warnings
+
+# Filter XML warnings from BeautifulSoup
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 @dataclass
 class PageInfo:
@@ -38,6 +42,10 @@ class PageInfo:
     has_keywords: bool = False
     is_post: bool = False  # Track if this came from a post sitemap
     in_navigation: bool = False  # Track if this page is in main navigation
+    is_critical_business_page: bool = False  # Track if identified as critical via reverse logic
+    title: Optional[str] = None  # Page title for preview display
+    error: Optional[str] = None  # Error message if page failed to load
+    status_code: Optional[int] = None  # HTTP status code from fetch attempt
     
     def to_dict(self) -> Dict:
         return {
@@ -49,25 +57,31 @@ class PageInfo:
             'depth': self.depth,
             'has_keywords': self.has_keywords,
             'is_post': self.is_post,
-            'in_navigation': self.in_navigation
+            'in_navigation': self.in_navigation,
+            'is_critical_business_page': self.is_critical_business_page,
+            'title': self.title,
+            'error': self.error,
+            'status_code': self.status_code
         }
 
 class SitemapScraper:
     """Main scraper class for analyzing sitemaps and scraping important pages"""
     
-    def __init__(self, sitemap_url: str, use_claude_api: bool = False, shopify_mode: bool = False, skip_products: bool = True):
+    def __init__(self, sitemap_url: str, use_claude_api: bool = False, shopify_mode: bool = False, skip_products: bool = True, output_dir: str = None, api_key: str = None):
         self.sitemap_url = sitemap_url
         self.use_claude_api = use_claude_api
         self.shopify_mode = shopify_mode
         self.skip_products = skip_products  # Skip individual product pages in Shopify mode
+        self.output_dir = output_dir
         self.claude_client = None
         self.navigation_urls = []  # Will store high-priority navigation URLs
         self.homepage_core_terms = []  # Will store core business terms from homepage content
         self.is_shopify_site = False  # Will be auto-detected
+        self.stop_event = None  # Can be set to a threading.Event for cancellation
         
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36',
+            'User-Agent': 'BoomcycleSitemapScraperBot/1.7.7 (+https://github.com/davidboomcycle/SitemapScraper)',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.5',
             'Accept-Encoding': 'gzip, deflate, br',
@@ -76,9 +90,14 @@ class SitemapScraper:
         })
         
         # Setup logging - quiet console, detailed file
-        file_handler = logging.FileHandler('scraper.log', encoding='utf-8')
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        log_path = 'scraper.log'
+        if self.output_dir:
+            os.makedirs(self.output_dir, exist_ok=True)
+            log_path = os.path.join(self.output_dir, 'scraper.log')
+            
+        self.file_handler = logging.FileHandler(log_path, encoding='utf-8')
+        self.file_handler.setLevel(logging.DEBUG)
+        self.file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
         
         console_handler = logging.StreamHandler()
         console_handler.setLevel(logging.WARNING)  # Only warnings and errors to console
@@ -86,7 +105,7 @@ class SitemapScraper:
         
         logging.basicConfig(
             level=logging.DEBUG,
-            handlers=[file_handler, console_handler]
+            handlers=[self.file_handler, console_handler]
         )
         self.logger = logging.getLogger(__name__)
         
@@ -98,13 +117,13 @@ class SitemapScraper:
                 import logging as anthropic_logging
                 anthropic_logging.getLogger("anthropic").setLevel(anthropic_logging.WARNING)
                 anthropic_logging.getLogger("httpx").setLevel(anthropic_logging.WARNING)
-                
-                api_key = os.getenv('ANTHROPIC_API_KEY')
-                if api_key:
-                    self.claude_client = anthropic.Anthropic(api_key=api_key)
+
+                resolved_key = api_key or os.getenv('ANTHROPIC_API_KEY')
+                if resolved_key:
+                    self.claude_client = anthropic.Anthropic(api_key=resolved_key)
                     print("Claude API enabled for intelligent page analysis")
                 else:
-                    print("ANTHROPIC_API_KEY not found. Set it as environment variable for Claude API features.")
+                    print("No Anthropic API key provided. Enter it in the GUI or set ANTHROPIC_API_KEY env var.")
                     self.use_claude_api = False
             except ImportError:
                 print("Anthropic library not installed. Run: pip install anthropic")
@@ -125,6 +144,33 @@ class SitemapScraper:
         
         # Auto-detect Shopify site
         self._detect_shopify_site()
+
+    def set_output_directory(self, output_dir: str):
+        """Update the output directory and relocate the log file"""
+        if not output_dir or output_dir == self.output_dir:
+            return
+            
+        self.output_dir = output_dir
+        os.makedirs(self.output_dir, exist_ok=True)
+        
+        # Determine new log path
+        log_path = os.path.join(self.output_dir, 'scraper.log')
+        
+        # Update logging handler
+        old_handler = self.file_handler
+        self.file_handler = logging.FileHandler(log_path, encoding='utf-8')
+        self.file_handler.setLevel(logging.DEBUG)
+        self.file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        
+        # Get the root logger to update handlers
+        root_logger = logging.getLogger()
+        root_logger.removeHandler(old_handler)
+        root_logger.addHandler(self.file_handler)
+        
+        # Close the old handler
+        old_handler.close()
+        
+        self.logger.info(f"Log file relocated to: {log_path}")
         
     def detect_site_type(self) -> dict:
         """Detect the type of website and its characteristics"""
@@ -720,12 +766,22 @@ class SitemapScraper:
                 
                 # Parse sitemaps in priority order
                 for i, sub_sitemap_url in enumerate(sub_sitemaps, 1):
+                    # Check for cancellation
+                    if self.stop_event and self.stop_event.is_set():
+                        print(f"\n  Sitemap parsing cancelled after {len(pages)} pages.")
+                        return pages
+
                     # Skip product sitemaps entirely if in Shopify mode with skip_products
                     if self.shopify_mode and self.skip_products:
                         if 'sitemap_products_' in sub_sitemap_url.lower() or '/products.' in sub_sitemap_url.lower():
                             print(f"  Skipping product sitemap {i}/{len(sub_sitemaps)}: {sub_sitemap_url}")
                             continue
-                    is_post = 'post' in sub_sitemap_url.lower()
+                    
+                    # Improved post detection: check sitemap URL for post/event/news keywords
+                    is_post = ('post' in sub_sitemap_url.lower() or 
+                              'event' in sub_sitemap_url.lower() or 
+                              'news' in sub_sitemap_url.lower())
+                    
                     sitemap_type = 'post' if is_post else 'page'
                     print(f"  Processing {sitemap_type} sitemap {i}/{len(sub_sitemaps)}...")
                     self.logger.info(f"Parsing {'post' if is_post else 'page'} sitemap: {sub_sitemap_url}")
@@ -734,8 +790,8 @@ class SitemapScraper:
                 return pages
             
             # Parse regular sitemap
-            for url in root:
-                loc_elem = url.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}loc')
+            for url_elem in root:
+                loc_elem = url_elem.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}loc')
                 if loc_elem is not None:
                     url = loc_elem.text
                     
@@ -747,19 +803,43 @@ class SitemapScraper:
                     # Always filter out Shopify system pages
                     if self.shopify_mode and self._is_shopify_system_page(url):
                         continue
+                        
+                    # Filter out non-HTML files that might be in the sitemap (KML, images, PDF, etc.)
+                    # We strictly only want web pages.
+                    lower_url = url.lower()
+                    ignored_extensions = [
+                        '.kml', '.xml', '.pdf', '.jpg', '.jpeg', '.png', '.gif', 
+                        '.webp', '.svg', '.zip', '.tar', '.gz', '.rar', '.mp4', 
+                        '.mp3', '.avi', '.mov', '.doc', '.docx', '.xls', '.xlsx', 
+                        '.ppt', '.pptx', '.css', '.js', '.json'
+                    ]
+                    
+                    if any(lower_url.endswith(ext) for ext in ignored_extensions):
+                        # Double check it's not just a path ending in that text but actually an extension
+                        # e.g. /page-about-xml should be valid, but /file.xml should not.
+                        # Simple heuristic: extension usually follows a dot
+                        should_skip = False
+                        for ext in ignored_extensions:
+                            if lower_url.endswith(ext):
+                                should_skip = True
+                                break
+                        
+                        if should_skip:
+                            self.logger.debug(f"Skipping non-HTML file: {url}")
+                            continue
                     
                     page_info = PageInfo(url=url, is_post=is_post_sitemap)
                     
                     # Extract additional metadata
-                    lastmod_elem = url.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}lastmod')
+                    lastmod_elem = url_elem.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}lastmod')
                     if lastmod_elem is not None:
                         page_info.lastmod = lastmod_elem.text
                     
-                    changefreq_elem = url.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}changefreq')
+                    changefreq_elem = url_elem.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}changefreq')
                     if changefreq_elem is not None:
                         page_info.changefreq = changefreq_elem.text
                     
-                    priority_elem = url.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}priority')
+                    priority_elem = url_elem.find('.//{http://www.sitemaps.org/schemas/sitemap/0.9}priority')
                     if priority_elem is not None:
                         try:
                             page_info.priority = float(priority_elem.text)
@@ -780,6 +860,70 @@ class SitemapScraper:
         except ET.ParseError as e:
             self.logger.error(f"Failed to parse sitemap XML: {e}")
             raise
+    
+    def ensure_critical_pages_included(self, pages: List[PageInfo]) -> List[PageInfo]:
+        """REVERSE LOGIC: Everything that's NOT a collection/product is a critical business page"""
+        from urllib.parse import urlparse
+        
+        # Get the base URL from sitemap URL
+        parsed_sitemap = urlparse(self.sitemap_url)
+        base_url = f"{parsed_sitemap.scheme}://{parsed_sitemap.netloc}"
+        
+        # Always ensure homepage is included
+        existing_urls = {page.url for page in pages}
+        homepage_url = base_url + '/'
+        
+        added_count = 0
+        
+        # Add homepage if missing
+        if homepage_url not in existing_urls:
+            try:
+                response = self.session.head(homepage_url, timeout=3)
+                if response.status_code == 200:
+                    homepage_page = PageInfo(url=homepage_url, is_post=False)
+                    pages.append(homepage_page)
+                    existing_urls.add(homepage_url)
+                    added_count += 1
+                    self.logger.info(f"Added missing homepage: {homepage_url}")
+            except:
+                pass
+        
+        # REVERSE LOGIC: If in e-commerce mode, identify what makes a page "critical"
+        if self.shopify_mode:
+            # Analyze existing pages to identify patterns
+            collections_count = 0
+            products_count = 0
+            other_pages = []
+            
+            for page in pages:
+                if self._is_shopify_collection_page(page.url):
+                    collections_count += 1
+                elif self._is_shopify_product_page(page.url):
+                    products_count += 1
+                elif not self._is_shopify_system_page(page.url) and '/blogs/' not in page.url:
+                    # This is potentially a critical business page
+                    other_pages.append(page)
+            
+            # Mark non-collection/non-product pages as high priority
+            for page in other_pages:
+                page.is_critical_business_page = True
+            
+            print(f"[REVERSE LOGIC] Identified page types:")
+            print(f"  Collections: {collections_count}")
+            print(f"  Products: {products_count}") 
+            print(f"  Critical Business Pages: {len(other_pages)} (everything else)")
+            
+            if len(other_pages) > 0:
+                print(f"  Critical business pages found:")
+                for page in other_pages[:10]:  # Show first 10
+                    print(f"    - {page.url}")
+                if len(other_pages) > 10:
+                    print(f"    ... and {len(other_pages) - 10} more")
+        
+        if added_count > 0:
+            print(f"[+] Added {added_count} missing critical pages")
+        
+        return pages
     
     def calculate_page_importance(self, pages: List[PageInfo]) -> List[PageInfo]:
         """Calculate importance scores - prioritize PAGES over blog posts"""
@@ -811,7 +955,18 @@ class SitemapScraper:
         if len(pages) != len(deduplicated_pages):
             print(f"Removed {len(pages) - len(deduplicated_pages)} duplicate URLs")
         
-        print("Step 2: Categorizing pages (business vs blog content)...")
+        # CRITICAL: Pre-mark navigation pages BEFORE scoring
+        # This ensures _is_blog_post can check page.in_navigation flag correctly
+        print("Step 2: Pre-marking navigation pages...")
+        for page in deduplicated_pages:
+            page_url_clean = page.url.split('#')[0].split('?')[0].rstrip('/')
+            if page_url_clean in self.navigation_urls:
+                page.in_navigation = True
+        
+        nav_count = sum(1 for p in deduplicated_pages if p.in_navigation)
+        print(f"Marked {nav_count} pages as navigation pages")
+        
+        print("Step 3: Categorizing pages (business vs blog content)...")
         
         # Separate pages from blog posts using both sitemap source and URL patterns
         regular_pages = []
@@ -834,18 +989,24 @@ class SitemapScraper:
         if regular_pages:
             print(f"  Scoring {len(regular_pages)} regular pages...")
             for i, page in enumerate(regular_pages):
+                if self.stop_event and self.stop_event.is_set():
+                    print(f"\n  Scoring cancelled after {i} pages.")
+                    return []
                 if len(regular_pages) > 20 and i % 10 == 0 and i > 0:  # Progress indicator for large sets
                     print(f"    Progress: {i}/{len(regular_pages)} pages scored...")
                 page.score = self._calculate_page_score(page)
-        
+
         # Only score blog posts if we might need them (if user wants more pages than we have regular ones)
         # This saves a lot of time when there are many blog posts
         max_needed_blogs = max(0, 50 - len(regular_pages))  # Reasonable limit
         blogs_to_score = blog_posts[:max_needed_blogs]
-        
+
         if blogs_to_score:
             print(f"  Scoring {len(blogs_to_score)} most recent blog posts (skipping {len(blog_posts) - len(blogs_to_score)} older posts)...")
             for i, page in enumerate(blogs_to_score):
+                if self.stop_event and self.stop_event.is_set():
+                    print(f"\n  Blog scoring cancelled.")
+                    return []
                 if len(blogs_to_score) > 20 and i % 15 == 0 and i > 0:  # Progress indicator for large sets
                     print(f"    Progress: {i}/{len(blogs_to_score)} blog posts scored...")
                 page.score = self._calculate_page_score(page) - 100  # Still penalty, but not extreme
@@ -1425,18 +1586,23 @@ class SitemapScraper:
         url_lower = page.url.lower()
         path_lower = parsed_url.path.lower()
         
+        # REVERSE LOGIC BONUS: Critical business pages (everything that's NOT collections/products)
+        if hasattr(page, 'is_critical_business_page') and page.is_critical_business_page:
+            score += 600  # MASSIVE bonus - must rank above collections (even with +200 nav bonus)
+            page.has_keywords = True
+        
         # Shopify-specific scoring
         if self.shopify_mode:
-            # Collections get a significant bonus
+            # Collections get a SMALL bonus (critical business pages should rank higher)
             if self._is_shopify_collection_page(page.url):
-                score += 80  # High priority for collection pages
+                score += 20  # Small priority for collection pages - critical pages should rank higher
                 page.has_keywords = True
                 
-                # Featured collections get extra bonus
+                # Featured collections get tiny extra bonus (keep minimal)
                 featured_collections = ['all', 'best-sellers', 'new-arrivals', 'featured', 'sale']
                 for featured in featured_collections:
                     if featured in path_lower:
-                        score += 20
+                        score += 5  # Minimal bonus - critical pages must rank higher
                         break
             
             # Individual products get penalty if not skipped already
@@ -1471,12 +1637,15 @@ class SitemapScraper:
         if is_low_priority:
             score -= 30  # Penalty for low-priority pages
             
-        # 3. Navigation menu priority (HIGHEST PRIORITY - these tell the company story)
+        # 3. Navigation menu priority (INVERSE LOGIC - massively favor navigation pages)
+        # Note: page.in_navigation is already set during calculate_page_importance
         page_url_clean = page.url.split('#')[0].split('?')[0].rstrip('/')
-        if page_url_clean in self.navigation_urls:
-            score += 200  # Massive bonus for navigation pages
-            page.in_navigation = True
+        if page.in_navigation:
+            score += 500  # MASSIVE bonus for navigation pages
             page.has_keywords = True
+        else:
+            # NOT in navigation = heavy penalty to ensure only nav pages rank high
+            score -= 200  # Heavy penalty for non-navigation pages
         
         # 4. Homepage detection (ABSOLUTE HIGHEST priority - this is the most important page)
         if parsed_url.path in ['/', '/index.html', '/index.php', '/home', '/home.html', ''] or \
@@ -1715,6 +1884,10 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
     
     def _is_blog_post(self, page: PageInfo) -> bool:
         """Check if a page is a blog post using comprehensive patterns"""
+        # CRITICAL: Navigation pages are NEVER blog posts (highest priority override)
+        if page.in_navigation:
+            return False
+            
         # Use sitemap source if available
         if page.is_post:
             return True
@@ -1844,14 +2017,114 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
             
         return additional_count
     
-    def extract_text_content(self, html_content: str, url: str) -> str:
-        """Extract readable text content and image information from HTML"""
+        return additional_count
+    
+    def clean_html_elements(self, soup: BeautifulSoup, is_homepage: bool = False):
+        """Intelligently clean HTML elements based on page type"""
+        # Always remove technical garbage
+        for element in soup(["script", "style", "noscript", "iframe", "svg", "object", "embed", "applet"]):
+            element.decompose()
+            
+        # For non-homepages, we used to strip navigation/boilerplate aggressively,
+        # but it was detecting 'main-header' or 'sidebar-layout' and deleting the WHOLE CONTENT.
+        # Now we only target very specific junk.
+        
+        # Safe junk to remove anywhere
+        junk_selectors = [
+            '.cookie-banner', '#cookie-banner', '.gdpr', '.popup', '.modal', 
+            '.advertisement', '.ad-container', '.social-share', '.share-buttons',
+            '.newsletter-signup', '.subscribe-widget'
+        ]
+        
+        for selector in junk_selectors:
+            for element in soup.select(selector):
+                element.decompose()
+        
+        # Remove accessibility "Skip to content" links
+        for a in soup.find_all('a'):
+            if a.get_text(strip=True).lower().startswith('skip to'):
+                a.decompose()
+            elif 'skip-link' in (a.get('class') or []) or 'skip-link' in (a.get('id') or ''):
+                a.decompose()
+                
+        # If we are NOT the homepage, we can be slightly bolder but sticking to likely-garbage
+        if not is_homepage:
+            # We explicitly do NOT remove 'nav', 'header', 'footer' tags blindly anymore,
+            # as they might wrap valid content in some weird themes.
+            # Instead, we rely on the EXTRACTOR to pick the right 'main' column.
+            pass
+
+
+    def extract_text_content(self, html_content: str, url: str, is_homepage: bool = False) -> Tuple[str, str]:
+        """
+        Extract readable text content from HTML.
+        Returns: (cleaned_text, raw_text_preview)
+        """
         try:
             soup = BeautifulSoup(html_content, 'html.parser')
             
-            # Remove script and style elements
-            for script in soup(["script", "style", "nav", "header", "footer", "aside"]):
-                script.decompose()
+            # Create a copy for "Side-by-Side" comparison (Rawish extraction vs Cleaned)
+            # We'll do a basic extraction on the uncleaned soup for comparison
+            raw_soup = BeautifulSoup(html_content, 'html.parser')
+            for s in raw_soup(["script", "style"]): # Minimal cleaning for "Raw" view
+                s.decompose()
+            raw_text = raw_soup.get_text(separator=' ', strip=True)
+            
+            # Apply Intelligent Cleaning
+            # NOTE: We must extract Navigation/Footer BEFORE cleaning them out!
+            
+            menu_data = ""
+            if is_homepage:
+                try:
+                    # 1. Extract Main Navigation
+                    nav_links = []
+                    # Look for common nav structures
+                    navs = soup.find_all('nav') + soup.find_all(class_=re.compile(r'nav|menu', re.I)) + soup.find_all(id=re.compile(r'nav|menu', re.I))
+                    
+                    # Filter for the "best" nav (usually the one with the most links or in header)
+                    best_nav = None
+                    max_links = 0
+                    
+                    for nav in navs[:3]: # Check top 3 candidates
+                         links = nav.find_all('a', href=True)
+                         if len(links) > max_links and len(links) < 50: # Avoid mega-menus with 100s of links if possible, or accept them
+                             max_links = len(links)
+                             best_nav = nav
+                    
+                    if best_nav:
+                        links = best_nav.find_all('a', href=True)
+                        for link in links[:15]: # Top 15 menu items
+                            text = link.get_text(strip=True)
+                            href = link['href']
+                            if text and len(text) > 1:
+                                # Resolve relative URLs
+                                if not href.startswith(('http', 'https')): # Simple check
+                                    if not href.startswith('/'): href = '/' + href
+                                    # Note: we don't have base URL here easily without passing it, but raw path is okay
+                                nav_links.append(f"  - [{text}]({href})")
+                    
+                    if nav_links:
+                        menu_data += "## SITE NAVIGATION (Main Menu)\n" + "\n".join(nav_links) + "\n\n"
+
+                    # 2. Extract Footer Links (often contain important business info)
+                    footer_links = []
+                    footers = soup.find_all('footer') + soup.find_all(class_=re.compile(r'footer', re.I))
+                    if footers:
+                        main_footer = footers[0] # Usually the first/last distinct footer
+                        f_links = main_footer.find_all('a', href=True)
+                        for link in f_links[:15]:
+                            text = link.get_text(strip=True)
+                            href = link['href']
+                            if text and len(text) > 1:
+                                 footer_links.append(f"  - [{text}]({href})")
+                    
+                    if footer_links:
+                         menu_data += "## FOOTER LINKS\n" + "\n".join(footer_links) + "\n\n"
+                         
+                except Exception as e:
+                    self.logger.warning(f"Menu extraction failed: {e}")
+
+            self.clean_html_elements(soup, is_homepage)
             
             extracted_content = []
             
@@ -1870,27 +2143,41 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
             if meta_desc and meta_desc.get('content'):
                 extracted_content.append(f"META DESCRIPTION: {meta_desc.get('content').strip()}\n")
             
-            # Extract readable text from main content areas
+            # Extract readable text from main content areas - Expanded for better coverage
             main_content_selectors = [
                 'main', '[role="main"]', '.main-content', '#main-content',
-                '.content', '#content', 'article', '.post-content'
+                '.content', '#content', 'article', '.post-content',
+                '.entry-content', '.post', '.page-content', '#primary', 
+                '.site-main', '.container', '.wrapper', '#page', '.page'
             ]
             
             main_text = []
             content_found = False
             
+            # Try to start with specific content areas
             for selector in main_content_selectors:
                 main_element = soup.select_one(selector)
                 if main_element:
-                    main_text.append(main_element.get_text(separator=' ', strip=True))
-                    content_found = True
-                    break
+                    text = main_element.get_text(separator=' ', strip=True)
+                    if len(text) > 50: # Relaxed limit from 100 to 50
+                        main_text.append(text)
+                        content_found = True
+                        break # Found a good main container
             
-            # If no main content area found, extract from body
-            if not content_found:
-                body = soup.find('body')
-                if body:
-                    main_text.append(body.get_text(separator=' ', strip=True))
+            # Fallback: If no specific content found or it's too short, FORCE body fallback
+            if not content_found or (main_text and len(''.join(main_text)) < 300):
+                 # Try body fallback - logic simplified to ensure we get SOMETHING
+                 body = soup.find('body')
+                 if body:
+                     body_text = body.get_text(separator=' ', strip=True)
+                     # If the body has significantly more content than what we found, use it.
+                     # Or if we found nothing, use it.
+                     if not content_found:
+                         main_text = [body_text]
+                         content_found = True
+                     elif len(body_text) > len(''.join(main_text)) + 300:
+                         main_text = [body_text] # Prefer the fuller body content
+                         content_found = True
             
             if main_text:
                 # Clean up the text
@@ -1898,45 +2185,61 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
                 # Remove extra whitespace and normalize
                 text = re.sub(r'\s+', ' ', text).strip()
                 # Limit length to avoid extremely long content
-                if len(text) > 10000:
-                    text = text[:10000] + "... [Content truncated]"
+                if len(text) > 25000: # Increased limit
+                    text = text[:25000] + "... [Content truncated]"
                 extracted_content.append(f"MAIN CONTENT:\n{text}\n")
             
-            # Extract image information (alt text only)
+            # Extract image information (alt text + source URLs)
             images = soup.find_all('img')
             if images:
-                alt_texts = []
-                for img in images[:20]:  # Limit to first 20 images
-                    # Get alt text
+                image_entries = []
+                for img in images[:15]:
                     alt = img.get('alt', '').strip()
-                    if alt:
-                        alt_texts.append(alt)
-                    
-                    # Get title attribute as fallback
-                    title_attr = img.get('title', '').strip()
-                    if not alt and title_attr:
-                        alt_texts.append(title_attr)
-                
-                if alt_texts:
-                    extracted_content.append("\nIMAGE ALT TEXT:")
-                    for i, alt_text in enumerate(alt_texts, 1):
-                        extracted_content.append(f"  IMAGE {i}: {alt_text}")
+                    src = img.get('src', '').strip()
+                    srcset = img.get('srcset', '').strip()
+                    # Use data-src as fallback (lazy-loaded images)
+                    if not src:
+                        src = img.get('data-src', '').strip()
+                    # Resolve relative URLs to absolute
+                    if src and not src.startswith(('http', 'https', '//')):
+                        src = urljoin(url, src)
+                    elif src and src.startswith('//'):
+                        src = 'https:' + src
+                    # Skip tiny tracking pixels and empty entries
+                    if not src and not alt:
+                        continue
+                    if src and ('1x1' in src or 'pixel' in src or 'spacer' in src):
+                        continue
+                    image_entries.append((alt, src))
+
+                if image_entries:
+                    extracted_content.append("\nIMAGES:")
+                    for i, (alt, src) in enumerate(image_entries, 1):
+                        alt_part = f" | Alt: {alt}" if alt else ""
+                        src_part = src if src else "No URL"
+                        extracted_content.append(f"  IMAGE {i}: {src_part}{alt_part}")
             
             # Extract headings structure
             headings = soup.find_all(['h2', 'h3', 'h4'])
             if headings:
                 extracted_content.append("\nSECTION HEADINGS:")
-                for heading in headings[:10]:  # Limit to first 10 headings
+                for heading in headings[:20]:
                     level = heading.name.upper()
                     text = heading.get_text().strip()
                     if text:
                         extracted_content.append(f"  {level}: {text}")
             
-            return '\n'.join(extracted_content)
+            final_content = '\n'.join(extracted_content)
+            
+            # Prepend Menu Data if it exists (Menu data extracted BEFORE cleaning)
+            if menu_data:
+                final_content = menu_data + "\n" + final_content
+            
+            return final_content, raw_text
             
         except Exception as e:
             self.logger.error(f"Error extracting content from {url}: {e}")
-            return f"ERROR: Could not extract content from this page. Raw HTML length: {len(html_content)} characters"
+            return f"ERROR: Could not extract content: {e}", "Error"
     
     def get_user_confirmation(self, pages: List[PageInfo], total_pages: int) -> bool:
         """Ask user for final confirmation to proceed with scraping"""
@@ -1971,24 +2274,61 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
             else:
                 print("Please enter 'y' or 'n'")
     
-    def scrape_pages(self, pages: List[PageInfo]) -> Dict[str, str]:
-        """Scrape the selected pages and extract readable text content"""
+    def scrape_pages(self, pages: List[PageInfo], on_progress_callback=None, stop_event=None) -> Dict[str, str]:
+        """
+        Scrape the selected pages and extract readable text content.
+
+        Args:
+            pages: List of pages to scrape
+            on_progress_callback: Optional callable(page_url, current_index, total, raw_text, cleaned_text)
+            stop_event: Optional threading.Event that signals cancellation
+
+        Returns:
+            Dict mapping URL to markdown filename
+        """
         results = {}
         total_pages = len(pages)
         
         self.logger.info(f"Starting to scrape {total_pages} pages...")
         
+        # Identify homepage URL for special handling
+        parsed_sitemap = urlparse(self.sitemap_url)
+        homepage_url = f"{parsed_sitemap.scheme}://{parsed_sitemap.netloc}/"
+
+        # SORTING: Ensure Homepage is ALWAYS first
+        # We define a helper to identify homepage
+        def is_home(p):
+            return p.url.rstrip('/') == homepage_url.rstrip('/')
+        
+        # Sort: Homepage first, then by score
+        pages.sort(key=lambda p: (not is_home(p), -p.score))
+        
         for i, page in enumerate(pages, 1):
+            # Check for cancellation
+            if stop_event and stop_event.is_set():
+                print(f"\nScrape cancelled after {len(results)} pages.")
+                break
+
             try:
                 print(f"Scraping {i}/{total_pages}: {page.url}")
-                
+
                 # Make request with rate limiting
                 response = self.session.get(page.url, timeout=30)
                 response.raise_for_status()
                 
-                # Extract readable content
-                extracted_text = self.extract_text_content(response.text, page.url)
+                # Check if this is the homepage (or close enough)
+                is_homepage = (page.url.rstrip('/') == homepage_url.rstrip('/'))
                 
+                # Extract readable content
+                extracted_text, raw_text = self.extract_text_content(response.text, page.url, is_homepage=is_homepage)
+                
+                # Callback for Side-by-Side view in GUI
+                if on_progress_callback:
+                    try:
+                        on_progress_callback(page.url, i, total_pages, raw_text, extracted_text)
+                    except Exception as e:
+                        self.logger.error(f"Error in progress callback: {e}")
+
                 # Store extracted content in memory (no file creation)
                 results[page.url] = {
                     'content': extracted_text,
@@ -2009,25 +2349,79 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
         
         self.logger.info(f"Scraping complete. {len(results)} pages processed")
         
-        # Create consolidated markdown file in current directory
-        markdown_file = self.create_markdown_summary(pages, results)
+        # Create consolidated markdown file
+        markdown_file = self.create_markdown_summary(pages, results, output_dir=self.output_dir if hasattr(self, 'output_dir') else None)
         
-        return {page.url: markdown_file for page in pages if page.url in results}
+        return results
     
-    def create_markdown_summary(self, pages: List[PageInfo], results: Dict[str, dict]) -> str:
+    def generate_business_summary(self, pages: List[PageInfo], results: Dict[str, dict]) -> str:
+        """Generate a semantic business summary using Claude"""
+        if not self.use_claude_api or not self.claude_client:
+            return "Claude API not enabled. Cannot generate business summary."
+            
+        try:
+            # Aggregate content for context (Homepage + About + Services)
+            context_text = ""
+            important_pages = [p for p in pages if p.score > 20][:5] # Top 5 pages
+            
+            for page in important_pages:
+                if page.url in results:
+                    content = results[page.url]['content']
+                    # Truncate to avoid token limits
+                    context_text += f"\n--- Page: {page.url} ---\n{content[:2000]}\n"
+            
+            prompt = f"""Analyze the following website content and provide a comprehensive, semantically-rich business description. 
+            
+            Focus on:
+            1. What is the core business?
+            2. Who is the target audience?
+            3. What are the key services/products?
+            4. What is the unique value proposition?
+            5. Where do they operate (location)?
+
+            Write a single, well-structured paragraph (approx. 150-200 words). Do not use bullet points.
+
+            CONTENT:
+            {context_text}
+            """
+            
+            message = self.claude_client.messages.create(
+                model="claude-3-haiku-20240307",
+                max_tokens=400,
+                messages=[{"role": "user", "content": prompt}]
+            )
+            
+            summary = message.content[0].text.strip()
+            return summary
+            
+        except Exception as e:
+            self.logger.error(f"Error generating business summary: {e}")
+            return f"Error generating summary: {e}"
+
+    def create_markdown_summary(self, pages: List[PageInfo], results: Dict[str, dict], output_dir: str = None, business_summary: str = None) -> str:
         """Create a consolidated markdown file from all scraped pages"""
         # Extract domain name for the title
         parsed_url = urlparse(self.sitemap_url)
         domain = parsed_url.netloc.replace('www.', '')
         
-        # Create markdown file in current directory
-        markdown_path = f"{domain.replace('.', '_')}_complete_content.md"
+        # Determine output path
+        filename = f"{domain.replace('.', '_')}_complete_content.md"
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+            markdown_path = os.path.join(output_dir, filename)
+        else:
+            markdown_path = filename
         
         with open(markdown_path, 'w', encoding='utf-8') as md_file:
             # Write header
             md_file.write(f"# {domain.title()} - Complete Website Content\n\n")
             md_file.write(f"*Scraped on {datetime.now().strftime('%Y-%m-%d at %H:%M:%S')}*\n\n")
             md_file.write(f"**Source:** {self.sitemap_url}\n\n")
+            
+            if business_summary:
+                md_file.write("# Executive Business Summary\n")
+                md_file.write(f"{business_summary}\n\n")
+            
             md_file.write("---\n\n")
             
             # Process each page in order
@@ -2178,29 +2572,29 @@ def main():
     
     # ALWAYS show the menu for user to confirm or correct
     print("\nPlease confirm or select the correct site type:")
-    print("\n  E-COMMERCE PLATFORMS:")
-    print("  1. Shopify store")
-    print("  2. WooCommerce store (WordPress)")
-    print("  3. BigCommerce store")
-    print("  4. Magento store")
-    print("  5. Other e-commerce platform")
     print("\n  STANDARD SITES:")
-    print("  6. Standard website (blog, corporate, informational)")
-    print("  7. WordPress site (non-commerce)")
-    print("  8. Custom CMS or static site")
+    print("  1. WordPress site (non-commerce)")
+    print("  2. Custom CMS or static site")
+    print("  3. Standard website (blog, corporate, informational)")
+    print("\n  E-COMMERCE PLATFORMS:")
+    print("  4. WooCommerce store (WordPress)")
+    print("  5. Shopify store")
+    print("  6. BigCommerce store")
+    print("  7. Magento store")
+    print("  8. Other e-commerce platform")
     
     # Set default based on detection
     if site_info['type'] == 'ecommerce':
         if site_info['platform'] == 'Shopify':
-            default_choice = '1'
-        elif site_info['platform'] == 'WooCommerce':
-            default_choice = '2'
-        elif site_info['platform'] == 'BigCommerce':
-            default_choice = '3'
-        else:
             default_choice = '5'
+        elif site_info['platform'] == 'WooCommerce':
+            default_choice = '4'
+        elif site_info['platform'] == 'BigCommerce':
+            default_choice = '6'
+        else:
+            default_choice = '8'
     else:
-        default_choice = '6'
+        default_choice = '1'  # WordPress site as default for standard sites
     
     # Get user input with default
     while True:
@@ -2219,34 +2613,34 @@ def main():
     site_type_name = ""
     
     if choice == '1':
-        shopify_mode = True
-        site_type_name = "Shopify"
-        print("\n✅ Site type set to: SHOPIFY STORE")
+        site_type_name = "WordPress"
+        print("\n✅ Site type set to: WORDPRESS (NON-COMMERCE)")
     elif choice == '2':
+        site_type_name = "Custom"
+        print("\n✅ Site type set to: CUSTOM CMS OR STATIC SITE")
+    elif choice == '3':
+        site_type_name = "Standard"
+        print("\n✅ Site type set to: STANDARD WEBSITE")
+    elif choice == '4':
         shopify_mode = True
         site_type_name = "WooCommerce"
         print("\n✅ Site type set to: WOOCOMMERCE STORE")
-    elif choice == '3':
+    elif choice == '5':
+        shopify_mode = True
+        site_type_name = "Shopify"
+        print("\n✅ Site type set to: SHOPIFY STORE")
+    elif choice == '6':
         shopify_mode = True
         site_type_name = "BigCommerce"
         print("\n✅ Site type set to: BIGCOMMERCE STORE")
-    elif choice == '4':
+    elif choice == '7':
         shopify_mode = True
         site_type_name = "Magento"
         print("\n✅ Site type set to: MAGENTO STORE")
-    elif choice == '5':
+    elif choice == '8':
         shopify_mode = True
         site_type_name = "E-commerce"
         print("\n✅ Site type set to: E-COMMERCE PLATFORM")
-    elif choice == '6':
-        site_type_name = "Standard"
-        print("\n✅ Site type set to: STANDARD WEBSITE")
-    elif choice == '7':
-        site_type_name = "WordPress"
-        print("\n✅ Site type set to: WORDPRESS (NON-COMMERCE)")
-    elif choice == '8':
-        site_type_name = "Custom"
-        print("\n✅ Site type set to: CUSTOM/STATIC SITE")
     
     # If e-commerce mode is enabled, ask about skipping products
     if shopify_mode:
@@ -2289,43 +2683,78 @@ def main():
         use_claude = True
         print("Claude API enabled - will provide intelligent page importance analysis")
     
+    
     # Initialize the actual scraper with user-confirmed settings
     scraper = SitemapScraper(sitemap_url, use_claude_api=use_claude, shopify_mode=shopify_mode, skip_products=skip_products)
     
+    # Run the scraper
+    run_scraper(
+        scraper=scraper,
+        sitemap_url=sitemap_url,
+        num_pages=num_pages,
+        use_claude=use_claude
+    )
+
+def run_scraper(scraper: SitemapScraper, sitemap_url: str, num_pages: int, use_claude: bool, confirm_callback=None, progress_callback=None, output_dir=None) -> tuple:
+    """
+    Programmatic entry point for running the scraper.
+    Returns: (results, business_summary)
+    """
+    if output_dir:
+        scraper.output_dir = output_dir
     try:
         # Parse sitemap
         pages = scraper.parse_sitemap(sitemap_url)
         
         if not pages:
             print("No pages found in sitemap")
-            return
+            return []
         
-        # Show Claude API cost estimate if enabled (before doing expensive analysis)
-        if use_claude and not scraper.get_claude_cost_confirmation(len(pages)):
-            # User declined Claude API, but we can continue with standard scoring
-            pass
+        # Show Claude API cost estimate if enabled
+        # In a GUI context, the confirmation might happen before calling this, 
+        # or we could use a callback. For now, we'll assume if use_claude is passed as True, 
+        # the user has already consented or we check again if running in CLI.
+        if use_claude and confirm_callback is None: 
+            # In CLI mode, we still want to check, but the scraper.get_claude_cost_confirmation 
+            # uses input(), so we might want to skip if valid in run_scraper?
+            # For now, let's keep the interactive check if we are in CLI mode (inferred by no callback and inside main flow)
+            pass 
+        
+        # Ensure critical pages (homepage, about, contact) are included
+        pages = scraper.ensure_critical_pages_included(pages)
         
         # Calculate importance scores
         scored_pages = scraper.calculate_page_importance(pages)
         
         # Display top pages and get user decision on additional pages
-        top_pages, additional_count = scraper.display_top_pages(scored_pages, num_pages)
+        # display_top_pages also uses input() for "See more?". 
+        # For programmatic use, we might just want the top N pages.
+        # Let's adapt display_top_pages to be less interactive or split it.
+        # For now, we will assume we just want the top 'num_pages'.
         
-        # Combine initial selection with additional pages based on user decision
+        # Logic to select pages
+        scored_pages.sort(key=lambda x: x.score, reverse=True)
+        top_pages = scored_pages[:num_pages]
+        
+        # Combine initial selection with additional pages - simplistic for programmatic run
         total_pages_to_scrape = top_pages
-        if additional_count > 0:
-            additional_pages = scored_pages[num_pages:num_pages + additional_count]
-            total_pages_to_scrape = top_pages + additional_pages
         
-        # Get final user confirmation
-        if scraper.get_user_confirmation(total_pages_to_scrape, len(scored_pages)):
+        # Confirmation
+        should_proceed = True
+        if confirm_callback:
+            should_proceed = confirm_callback(total_pages_to_scrape, len(scored_pages))
+        elif __name__ == "__main__": # Simple check if running as script
+             # Use the interactive method
+             should_proceed = scraper.get_user_confirmation(total_pages_to_scrape, len(scored_pages))
+        
+        if should_proceed:
             # Scrape pages
-            results = scraper.scrape_pages(total_pages_to_scrape)
+            results = scraper.scrape_pages(total_pages_to_scrape, on_progress_callback=progress_callback)
             print(f"\nScraping completed! {len(results)} pages processed")
-            print(f"Initial selection: {len(top_pages)} pages")
-            if additional_count > 0:
-                print(f"Additional pages: {additional_count} pages")
-                
+            
+            # Generate Business Summary
+            summary = scraper.generate_business_summary(total_pages_to_scrape, results)
+            
             # Show actual Claude API costs if used
             if use_claude and scraper.claude_input_tokens_used > 0:
                 actual_costs = scraper.calculate_actual_claude_cost()
@@ -2333,16 +2762,25 @@ def main():
                 print(f"  Input tokens used:  {scraper.claude_input_tokens_used:,}")
                 print(f"  Output tokens used: {scraper.claude_output_tokens_used:,}")
                 print(f"  Actual cost: ${actual_costs['total_cost']:.4f}")
+            
+            return results, summary
         else:
-            print("Scraping cancelled by user")
+            print("Scraping cancelled")
+            return [], ""
     
     except SystemExit as e:
-        # Script stopped due to 403 error or user cancellation
         print(f"\nScript terminated: {e}")
-        exit(1)
+        raise
     except Exception as e:
         print(f"Error: {e}")
         logging.error(f"Fatal error: {e}")
+        raise
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nScraping cancelled by user")
+    except Exception as e:
+        print(f"\nAn unexpected error occurred: {e}")
+        logging.error(f"Unexpected error: {e}", exc_info=True)

@@ -13,6 +13,9 @@ class MockResponse:
         self.headers = {}
 
 class MockSession:
+    def __init__(self):
+        self.headers = {}
+    
     def get(self, url, **kwargs):
         if 'robots.txt' in url:
             if 'myshopify.com' in url:
@@ -106,10 +109,10 @@ def test_detection_logic():
             print(f"Detected: type={site_info['type']}, platform={site_info['platform']}")
             
             if type_match and platform_match:
-                print("✅ PASSED")
+                print("[PASS] PASSED")
                 passed += 1
             else:
-                print("❌ FAILED")
+                print("[FAIL] FAILED")
                 failed += 1
                 if not type_match:
                     print(f"  Type mismatch: expected '{test['expected_type']}', got '{site_info['type']}'")
@@ -122,7 +125,7 @@ def test_detection_logic():
                     print(f"  - {ind}")
                     
         except Exception as e:
-            print(f"❌ ERROR: {e}")
+            print(f"[ERROR] ERROR: {e}")
             failed += 1
     
     print("\n" + "="*60)

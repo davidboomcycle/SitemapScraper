@@ -75,6 +75,11 @@ scraped_pages/
 *.log
 junkfile.txt
 
+# Generated content files (don't commit scraped content)
+*_complete_content.md
+*_complete_content.md.bak
+*_2025-*.md
+
 # IMPORTANT: Never commit service account keys or credentials
 *.json
 *.key
