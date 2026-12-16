@@ -47,10 +47,16 @@ class TextRedirector(object):
 
 
 class ScraperGUI(ctk.CTk):
+    AI_PROVIDER_LABELS = {
+        "codex": "Codex - ChatGPT plan (recommended)",
+        "anthropic": "Claude API - usage billed",
+        "none": "AI off - standard scoring",
+    }
+
     def __init__(self):
         super().__init__()
 
-        self.title("Sitemap Scraper v1.7.7")
+        self.title("Sitemap Scraper v1.8.1")
         self.geometry("1200x900")
         
         self.last_scraped_file = None
@@ -131,7 +137,8 @@ class ScraperGUI(ctk.CTk):
         """Save current settings to JSON file"""
         try:
             settings = {
-                'api_key': self.api_key_entry.get().strip()
+                'api_key': self.api_key_entry.get().strip(),
+                'ai_provider': self._selected_ai_provider(),
             }
             with open(self.settings_file, 'w') as f:
                 json.dump(settings, f)
@@ -191,16 +198,26 @@ class ScraperGUI(ctk.CTk):
         self.controls_frame.grid_columnconfigure(1, weight=1)
 
         # Row 2: Initial Logic settings (kept for backend logic, but hidden from primary view if irrelevant or defaults)
-        self.target_label = ctk.CTkLabel(self.controls_frame, text="Approx Target Pages:")
+        self.target_label = ctk.CTkLabel(self.controls_frame, text="Custom Top Pages:")
         self.target_label.grid(row=2, column=0, padx=10, pady=10, sticky="w")
         
         self.num_pages_entry = ctk.CTkEntry(self.controls_frame, width=60)
         self.num_pages_entry.insert(0, "10")
         self.num_pages_entry.grid(row=2, column=1, padx=10, pady=10, sticky="w")
         
-        self.use_claude_var = ctk.BooleanVar(value=True)
-        self.claude_switch = ctk.CTkSwitch(self.controls_frame, text="Use Claude API", variable=self.use_claude_var)
-        self.claude_switch.grid(row=2, column=2, padx=10, pady=10, sticky="w")
+        saved_provider = self.saved_settings.get('ai_provider', 'codex')
+        if saved_provider not in self.AI_PROVIDER_LABELS:
+            saved_provider = 'codex'
+        self.ai_provider_var = ctk.StringVar(value=self.AI_PROVIDER_LABELS[saved_provider])
+        self.ai_provider_menu = ctk.CTkComboBox(
+            self.controls_frame,
+            width=300,
+            values=list(self.AI_PROVIDER_LABELS.values()),
+            variable=self.ai_provider_var,
+            command=self.on_ai_provider_changed,
+            state="readonly",
+        )
+        self.ai_provider_menu.grid(row=2, column=2, padx=10, pady=10, sticky="w")
 
         # Row 3: API Key
         self.api_key_label = ctk.CTkLabel(self.controls_frame, text="Anthropic API Key:")
@@ -217,6 +234,7 @@ class ScraperGUI(ctk.CTk):
         self.api_key_toggle = ctk.CTkButton(self.controls_frame, text="Show", width=60, command=self.toggle_api_key_visibility)
         self.api_key_toggle.grid(row=3, column=2, padx=10, pady=(0, 10), sticky="w")
         self._api_key_visible = False
+        self.on_ai_provider_changed(self.ai_provider_var.get())
 
         # Row 4: Shopify Mode toggle
         self.shopify_mode_var = ctk.BooleanVar(value=False)
@@ -249,18 +267,26 @@ class ScraperGUI(ctk.CTk):
         self.decision_info_label = ctk.CTkLabel(self.decision_frame, text="Found 0 total pages.", font=("Arial", 14))
         self.decision_info_label.pack(pady=5)
         
-        self.radio_var = ctk.IntVar(value=1)
+        # 0 = custom top-N field, positive values = fixed top-N presets,
+        # -1 = core pages only, -2 = every sitemap item.
+        self.radio_var = ctk.IntVar(value=0)
         self.radio_frame = ctk.CTkFrame(self.decision_frame, fg_color="transparent")
         self.radio_frame.pack(pady=10)
+
+        self.radio_custom = ctk.CTkRadioButton(self.radio_frame, text="Scrape Top 10 Priority Pages", variable=self.radio_var, value=0)
+        self.radio_custom.pack(anchor="w", pady=4)
+
+        self.radio_top_100 = ctk.CTkRadioButton(self.radio_frame, text="Scrape Top 100 Priority Pages", variable=self.radio_var, value=100)
+        self.radio_top_100.pack(anchor="w", pady=4)
+
+        self.radio_top_500 = ctk.CTkRadioButton(self.radio_frame, text="Scrape Top 500 Priority Pages", variable=self.radio_var, value=500)
+        self.radio_top_500.pack(anchor="w", pady=4)
         
-        self.radio_limited = ctk.CTkRadioButton(self.radio_frame, text="Scrape Restricted Count", variable=self.radio_var, value=1)
-        self.radio_limited.pack(anchor="w", pady=5)
+        self.radio_no_blog = ctk.CTkRadioButton(self.radio_frame, text="Scrape Core Pages Only", variable=self.radio_var, value=-1)
+        self.radio_no_blog.pack(anchor="w", pady=4)
         
-        self.radio_no_blog = ctk.CTkRadioButton(self.radio_frame, text="Scrape Everything Except Blog", variable=self.radio_var, value=3)
-        self.radio_no_blog.pack(anchor="w", pady=5)
-        
-        self.radio_all = ctk.CTkRadioButton(self.radio_frame, text="Scrape ALL Pages", variable=self.radio_var, value=2)
-        self.radio_all.pack(anchor="w", pady=5)
+        self.radio_all = ctk.CTkRadioButton(self.radio_frame, text="Scrape EVERYTHING", variable=self.radio_var, value=-2)
+        self.radio_all.pack(anchor="w", pady=4)
         
         self.proceed_btn = ctk.CTkButton(self.decision_frame, text="Preview & Scrape >>", command=self.show_preview_dialog, fg_color="#2CC985", height=35, font=("Arial", 12, "bold"))
         self.proceed_btn.pack(pady=(10, 20))
@@ -308,6 +334,25 @@ class ScraperGUI(ctk.CTk):
         sys.stderr = self.redirector
         
         self.stop_event = threading.Event()
+
+    def _selected_ai_provider(self) -> str:
+        selected_label = self.ai_provider_var.get() if hasattr(self, 'ai_provider_var') else ''
+        for provider, label in self.AI_PROVIDER_LABELS.items():
+            if selected_label == label:
+                return provider
+        return 'codex'
+
+    def on_ai_provider_changed(self, _selection=None):
+        """Only show the API-key controls when the usage-billed Claude API is selected."""
+        if not hasattr(self, 'api_key_entry'):
+            return
+        widgets = (self.api_key_label, self.api_key_entry, self.api_key_toggle)
+        if self._selected_ai_provider() == 'anthropic':
+            for widget in widgets:
+                widget.grid()
+        else:
+            for widget in widgets:
+                widget.grid_remove()
     
     def toggle_api_key_visibility(self):
         """Toggle showing/hiding the API key"""
@@ -373,21 +418,22 @@ class ScraperGUI(ctk.CTk):
             self.start_button.configure(state="disabled", text="Analyzing...")
 
             # Initialize Scraper
-            use_claude = self.use_claude_var.get()
+            ai_provider = self._selected_ai_provider()
             shopify_mode = self.shopify_mode_var.get()
             entered_key = self.api_key_entry.get().strip() or None
 
-            # Save API key for next session
-            if entered_key:
-                self.save_settings()
+            # Save the provider choice (and the optional legacy API key) for next session.
+            self.save_settings()
 
             self.active_scraper = sitemap_scraper.SitemapScraper(
                 url,
-                use_claude_api=use_claude,
+                use_claude_api=ai_provider == 'anthropic',
                 shopify_mode=shopify_mode,
                 skip_products=shopify_mode,
                 output_dir=self.output_dir,
-                api_key=entered_key
+                api_key=entered_key,
+                ai_provider=ai_provider,
+                ai_candidate_limit=max(60, limit * 3),
             )
             # Share the stop_event so the scraper can check it inside its loops
             self.active_scraper.stop_event = self.stop_event
@@ -495,7 +541,7 @@ class ScraperGUI(ctk.CTk):
         
         self.decision_info_label.configure(text=breakdown_text)
         
-        self.radio_limited.configure(text=f"Scrape Top {limit} Priority Pages")
+        self.radio_custom.configure(text=f"Scrape Top {limit} Priority Pages")
         self.radio_no_blog.configure(text=f"Scrape Core Pages Only ({regular_pages} pages)")
         self.radio_all.configure(text=f"Scrape EVERYTHING ({total_pages} pages)")
         
@@ -572,20 +618,27 @@ class ScraperGUI(ctk.CTk):
         
         return error_count, error_pages
 
+    def get_selected_target_pages(self):
+        """Resolve the decision-panel choice to a page list and readable description."""
+        choice = self.radio_var.get()
+        if choice == -1:
+            pages = [p for p in self.analyzed_pages if not self.active_scraper._is_blog_post(p)]
+            return pages, "CORE PAGES ONLY"
+        if choice == -2:
+            return self.analyzed_pages, "EVERYTHING"
+
+        if choice == 0:
+            try:
+                limit = max(1, int(self.num_pages_entry.get()))
+            except (TypeError, ValueError):
+                limit = 10
+        else:
+            limit = max(1, int(choice))
+        return self.analyzed_pages[:limit], f"TOP {limit} PRIORITY PAGES"
+
     def show_preview_dialog(self):
         """Show preview of pages to be scraped with scores and titles"""
-        choice = self.radio_var.get()
-        
-        if choice == 1:  # Limited
-            try:
-                limit = int(self.num_pages_entry.get())
-            except:
-                limit = 10
-            target_list = self.analyzed_pages[:limit]
-        elif choice == 3:  # Everything except blog
-            target_list = [p for p in self.analyzed_pages if not self.active_scraper._is_blog_post(p)]
-        else:  # All (choice == 2)
-            target_list = self.analyzed_pages
+        target_list, _description = self.get_selected_target_pages()
         
         # Check for critical errors
         has_critical_errors = False
@@ -714,41 +767,28 @@ class ScraperGUI(ctk.CTk):
 
 
     def execute_scrape_choice(self):
-        # Check if Claude API was requested but failed to connect
-        if self.use_claude_var.get() and (not self.active_scraper.use_claude_api or not self.active_scraper.claude_client):
+        # Check if the requested AI provider failed to connect.
+        requested_provider = self._selected_ai_provider()
+        if requested_provider != 'none' and not self.active_scraper.ai_enabled:
+            provider_name = self.AI_PROVIDER_LABELS[requested_provider]
             response = messagebox.askyesno(
-                "Claude API Not Connected",
-                "Claude API is toggled ON but is not connected.\n\n"
-                "Possible reasons:\n"
-                "  - ANTHROPIC_API_KEY environment variable not set\n"
-                "  - anthropic library not installed\n\n"
-                "Without Claude, you will not get:\n"
+                "AI Provider Not Connected",
+                f"{provider_name} is selected but is not connected.\n\n"
+                "For Codex, run 'codex login' and sign in with ChatGPT.\n"
+                "For Claude API, enter a valid Anthropic API key.\n\n"
+                "Without AI, you will not get:\n"
                 "  - AI-powered page scoring\n"
                 "  - Business summary generation\n\n"
-                "Scrape anyway without Claude API?"
+                "Scrape anyway with standard scoring?"
             )
             if not response:
-                print("Scraping cancelled - Claude API not connected.")
+                print("Scraping cancelled - AI provider not connected.")
                 return
 
-        choice = self.radio_var.get()
+        target_list, description = self.get_selected_target_pages()
+        print(f"\nProceeding with {description}: {len(target_list)} pages...")
 
-        if choice == 1: # Limited
-            try:
-                limit = int(self.num_pages_entry.get())
-            except:
-                limit = 10
-            # Allow logic to include criticals effectively
-            target_list = self.analyzed_pages[:limit]
-            print(f"\nProceeding with TOP {len(target_list)} pages...")
-        elif choice == 3: # Everything except blog
-            target_list = [p for p in self.analyzed_pages if not self.active_scraper._is_blog_post(p)]
-            print(f"\nProceeding with {len(target_list)} pages (excluding blog posts)...")
-        else: # All (choice == 2)
-            target_list = self.analyzed_pages
-            print(f"\nProceeding with ALL {len(target_list)} pages...")
-        
-        # COST VALIDATION - Check estimated cost if Claude API is enabled
+        # COST VALIDATION - only the legacy Anthropic API is usage billed.
         if self.active_scraper.use_claude_api and self.active_scraper.claude_client:
             cost_estimate = self.active_scraper.estimate_claude_cost(len(target_list))
             estimated_total = cost_estimate['total_cost']

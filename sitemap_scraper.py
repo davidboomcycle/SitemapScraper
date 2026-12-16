@@ -25,6 +25,10 @@ import logging
 from dataclasses import dataclass
 import json
 import os
+import glob
+import shutil
+import subprocess
+import tempfile
 import warnings
 
 # Filter XML warnings from BeautifulSoup
@@ -67,9 +71,18 @@ class PageInfo:
 class SitemapScraper:
     """Main scraper class for analyzing sitemaps and scraping important pages"""
     
-    def __init__(self, sitemap_url: str, use_claude_api: bool = False, shopify_mode: bool = False, skip_products: bool = True, output_dir: str = None, api_key: str = None):
+    def __init__(self, sitemap_url: str, use_claude_api: bool = False, shopify_mode: bool = False,
+                 skip_products: bool = True, output_dir: str = None, api_key: str = None,
+                 ai_provider: str = None, ai_candidate_limit: int = 60):
         self.sitemap_url = sitemap_url
-        self.use_claude_api = use_claude_api
+        # Backward compatibility: older callers only know use_claude_api.
+        self.ai_provider = (ai_provider or ("anthropic" if use_claude_api else "none")).lower()
+        if self.ai_provider not in {"none", "codex", "anthropic"}:
+            self.ai_provider = "none"
+        self.use_claude_api = self.ai_provider == "anthropic"
+        self.ai_candidate_limit = max(10, min(int(ai_candidate_limit or 60), 150))
+        self.ai_available = False
+        self.codex_executable = None
         self.shopify_mode = shopify_mode
         self.skip_products = skip_products  # Skip individual product pages in Shopify mode
         self.output_dir = output_dir
@@ -81,7 +94,7 @@ class SitemapScraper:
         
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': 'BoomcycleSitemapScraperBot/1.7.7 (+https://github.com/davidboomcycle/SitemapScraper)',
+            'User-Agent': 'BoomcycleSitemapScraperBot/1.8.1 (+https://github.com/davidboomcycle/SitemapScraper)',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.5',
             'Accept-Encoding': 'gzip, deflate, br',
@@ -109,8 +122,10 @@ class SitemapScraper:
         )
         self.logger = logging.getLogger(__name__)
         
-        # Initialize Claude API after logger is set up
-        if use_claude_api:
+        # Initialize the selected AI provider after logging is available.
+        if self.ai_provider == "codex":
+            self._initialize_codex_cli()
+        elif self.ai_provider == "anthropic":
             try:
                 import anthropic
                 # Disable anthropic HTTP logging
@@ -121,13 +136,16 @@ class SitemapScraper:
                 resolved_key = api_key or os.getenv('ANTHROPIC_API_KEY')
                 if resolved_key:
                     self.claude_client = anthropic.Anthropic(api_key=resolved_key)
+                    self.ai_available = True
                     print("Claude API enabled for intelligent page analysis")
                 else:
                     print("No Anthropic API key provided. Enter it in the GUI or set ANTHROPIC_API_KEY env var.")
                     self.use_claude_api = False
+                    self.ai_provider = "none"
             except ImportError:
                 print("Anthropic library not installed. Run: pip install anthropic")
                 self.use_claude_api = False
+                self.ai_provider = "none"
         
         # Claude API cost tracking
         self.claude_input_tokens_used = 0
@@ -144,6 +162,128 @@ class SitemapScraper:
         
         # Auto-detect Shopify site
         self._detect_shopify_site()
+
+    @property
+    def ai_enabled(self) -> bool:
+        """Whether the selected AI provider is ready for use."""
+        return self.ai_provider != "none" and self.ai_available
+
+    @property
+    def ai_provider_name(self) -> str:
+        if self.ai_provider == "codex":
+            return "Codex (ChatGPT plan)"
+        if self.ai_provider == "anthropic":
+            return "Claude API"
+        return "AI off"
+
+    def _find_codex_executable(self) -> Optional[str]:
+        """Prefer the real npm-installed binary over a potentially stale .cmd shim."""
+        path_entry = shutil.which("codex")
+        if path_entry:
+            npm_bin = os.path.dirname(path_entry)
+            native_pattern = os.path.join(
+                npm_bin, "node_modules", "@openai", "codex", "node_modules", "@openai",
+                "codex-win32-*", "vendor", "*", "bin", "codex.exe"
+            )
+            native_matches = sorted(glob.glob(native_pattern), reverse=True)
+            if native_matches:
+                return native_matches[0]
+            return path_entry
+        return None
+
+    def _initialize_codex_cli(self):
+        """Verify that Codex is installed and signed in with ChatGPT subscription access."""
+        self.codex_executable = self._find_codex_executable()
+        if not self.codex_executable:
+            print("Codex CLI not found. Install Codex or choose AI off / Claude API.")
+            self.ai_provider = "none"
+            return
+
+        try:
+            check = subprocess.run(
+                [self.codex_executable, "login", "status"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env=self._codex_environment(),
+            )
+            status_text = f"{check.stdout}\n{check.stderr}".strip()
+            if check.returncode == 0 and "logged in using chatgpt" in status_text.lower():
+                self.ai_available = True
+                print("Codex AI enabled using your ChatGPT plan (Luna, low effort)")
+            else:
+                print("Codex is installed but not signed in with ChatGPT. Run: codex login")
+                self.logger.debug("Codex login status: %s", status_text)
+                self.ai_provider = "none"
+        except Exception as exc:
+            print(f"Could not verify Codex login: {exc}")
+            self.logger.debug("Codex initialization error", exc_info=True)
+            self.ai_provider = "none"
+
+    def _codex_environment(self) -> Dict[str, str]:
+        """Force cached ChatGPT authentication instead of usage-billed API-key auth."""
+        env = os.environ.copy()
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("CODEX_API_KEY", None)
+        return env
+
+    def _run_codex_prompt(self, prompt: str, timeout: int = 180) -> str:
+        """Run a bounded, read-only Codex job and return only its final response."""
+        if not self.codex_executable or not self.ai_available:
+            raise RuntimeError("Codex is not available")
+
+        base_args = [
+            self.codex_executable,
+            "exec",
+            "--ephemeral",
+            "--sandbox", "read-only",
+            "--skip-git-repo-check",
+            "--color", "never",
+            "-m", "gpt-5.6-luna",
+            "-c", 'model_reasoning_effort="low"',
+            "-",
+        ]
+        completed = subprocess.run(
+            base_args,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=self._codex_environment(),
+        )
+        if completed.returncode != 0:
+            details = (completed.stderr or completed.stdout or "Unknown Codex error").strip()
+            raise RuntimeError(details[-1200:])
+        return completed.stdout.strip()
+
+    @staticmethod
+    def _extract_json_response(response_text: str):
+        """Extract a JSON object from a model response without trusting markdown formatting."""
+        cleaned = response_text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            parsed_values = []
+            for index, char in enumerate(cleaned):
+                if char not in "[{":
+                    continue
+                try:
+                    value, _ = decoder.raw_decode(cleaned[index:])
+                    parsed_values.append(value)
+                except json.JSONDecodeError:
+                    continue
+            if parsed_values:
+                return parsed_values[-1]
+            raise ValueError("Codex did not return valid JSON")
 
     def set_output_directory(self, output_dir: str):
         """Update the output directory and relocate the log file"""
@@ -988,11 +1128,12 @@ class SitemapScraper:
         # Score regular pages first (these are most important)
         if regular_pages:
             print(f"  Scoring {len(regular_pages)} regular pages...")
+            progress_interval = max(10, len(regular_pages) // 40)
             for i, page in enumerate(regular_pages):
                 if self.stop_event and self.stop_event.is_set():
                     print(f"\n  Scoring cancelled after {i} pages.")
                     return []
-                if len(regular_pages) > 20 and i % 10 == 0 and i > 0:  # Progress indicator for large sets
+                if len(regular_pages) > 20 and i % progress_interval == 0 and i > 0:
                     print(f"    Progress: {i}/{len(regular_pages)} pages scored...")
                 page.score = self._calculate_page_score(page)
 
@@ -1014,6 +1155,11 @@ class SitemapScraper:
         # Set remaining blog posts to very low scores without detailed calculation
         for page in blog_posts[max_needed_blogs:]:
             page.score = -200  # Very low score, won't be selected
+
+        # Codex classification is intentionally batched. The legacy implementation made one
+        # API request per URL, which is far too slow for sitemaps containing thousands of pages.
+        if self.ai_provider == "codex" and self.ai_available:
+            self._apply_codex_intelligence_scores(regular_pages + blogs_to_score)
         
         print("Step 4: Ranking all pages by business importance...")
         
@@ -1808,6 +1954,61 @@ class SitemapScraper:
             score += claude_boost
         
         return round(score, 2)
+
+    def _apply_codex_intelligence_scores(self, pages: List[PageInfo]):
+        """Apply one lightweight Codex classification pass to the top heuristic candidates."""
+        candidates = sorted(
+            (page for page in pages if page.score > -75),
+            key=lambda page: page.score,
+            reverse=True,
+        )[:self.ai_candidate_limit]
+        if not candidates:
+            return
+
+        payload = [
+            {"id": index, "url": page.url, "base_score": round(page.score, 2)}
+            for index, page in enumerate(candidates)
+        ]
+        prompt = f"""This is a pure sitemap URL classification task. Do not use tools, browse, read files, or explain your work.
+
+Site: {self.sitemap_url}
+
+For each URL below, assign an integer adjustment from -50 to +50 representing its likely importance for understanding what the organization does and offers.
+- Homepage: +40
+- Core about, contact, programs, services, offerings, or high-level category pages: +25 to +35
+- Important detail pages central to the organization: +10 to +25
+- News, blog, event-instance, archive, tag, pagination, policy, utility, login, or duplicate-like pages: -10 to -50
+
+Return exactly one JSON object in this shape and include every id once:
+{{"scores":[{{"id":0,"adjustment":25}}]}}
+
+URLS:
+{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}
+"""
+
+        print(f"  Codex: classifying the top {len(candidates)} candidates in one low-effort batch...")
+        try:
+            response = self._run_codex_prompt(prompt, timeout=240)
+            parsed = self._extract_json_response(response)
+            score_rows = parsed.get("scores", []) if isinstance(parsed, dict) else []
+            applied = 0
+            for row in score_rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    page_id = int(row["id"])
+                    adjustment = max(-50, min(50, float(row["adjustment"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if 0 <= page_id < len(candidates):
+                    candidates[page_id].score = round(candidates[page_id].score + adjustment, 2)
+                    applied += 1
+            print(f"  Codex: applied AI adjustments to {applied}/{len(candidates)} candidates")
+            if applied != len(candidates):
+                self.logger.warning("Codex returned %s/%s valid classification rows", applied, len(candidates))
+        except Exception as exc:
+            print("  Codex classification was unavailable; continuing with standard scoring.")
+            self.logger.error("Codex classification error: %s", exc)
     
     def _get_claude_intelligence_score(self, page: PageInfo) -> float:
         """Use Claude API to intelligently analyze page importance"""
@@ -2355,9 +2556,9 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
         return results
     
     def generate_business_summary(self, pages: List[PageInfo], results: Dict[str, dict]) -> str:
-        """Generate a semantic business summary using Claude"""
-        if not self.use_claude_api or not self.claude_client:
-            return "Claude API not enabled. Cannot generate business summary."
+        """Generate a semantic business summary using the selected AI provider."""
+        if not self.ai_enabled:
+            return ""
             
         try:
             # Aggregate content for context (Homepage + About + Services)
@@ -2385,14 +2586,19 @@ RESPOND WITH ONLY THE NUMBER (e.g. 25 or -15)"""
             {context_text}
             """
             
+            if self.ai_provider == "codex":
+                codex_prompt = """This is a pure summarization task. Do not use tools, browse, read files, or explain your work.
+Return only the requested 150-200 word paragraph with no heading or markdown.
+
+""" + prompt
+                return self._run_codex_prompt(codex_prompt, timeout=180).strip()
+
             message = self.claude_client.messages.create(
                 model="claude-3-haiku-20240307",
                 max_tokens=400,
                 messages=[{"role": "user", "content": prompt}]
             )
-            
-            summary = message.content[0].text.strip()
-            return summary
+            return message.content[0].text.strip()
             
         except Exception as e:
             self.logger.error(f"Error generating business summary: {e}")
@@ -2676,16 +2882,25 @@ def main():
         except ValueError:
             print("Please enter a valid number")
     
-    # Ask about Claude API enhancement
-    use_claude = False
-    claude_input = input("\nUse Claude API for smarter page analysis? (y/n, default: n): ").strip().lower()
-    if claude_input in ['y', 'yes']:
-        use_claude = True
-        print("Claude API enabled - will provide intelligent page importance analysis")
+    # Choose the optional AI enhancement. Codex uses the cached ChatGPT subscription login.
+    print("\nAI enhancement:")
+    print("  1. Codex - ChatGPT plan (recommended)")
+    print("  2. Claude API - usage billed")
+    print("  3. AI off - standard scoring")
+    ai_choice = input("Choose 1-3 (default: 1): ").strip() or "1"
+    ai_provider = {"1": "codex", "2": "anthropic", "3": "none"}.get(ai_choice, "codex")
+    use_claude = ai_provider == "anthropic"
     
     
     # Initialize the actual scraper with user-confirmed settings
-    scraper = SitemapScraper(sitemap_url, use_claude_api=use_claude, shopify_mode=shopify_mode, skip_products=skip_products)
+    scraper = SitemapScraper(
+        sitemap_url,
+        use_claude_api=use_claude,
+        shopify_mode=shopify_mode,
+        skip_products=skip_products,
+        ai_provider=ai_provider,
+        ai_candidate_limit=max(60, num_pages * 3),
+    )
     
     # Run the scraper
     run_scraper(

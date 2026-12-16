@@ -8,12 +8,13 @@ Intelligent sitemap-based web scraper that analyzes page importance and extracts
 - **Intelligent Page Scoring** - Business-first algorithm ranks pages by importance (services, about, contact) over blog posts and low-value pages
 - **Homepage Navigation Analysis** - Extracts main navigation links to boost priority of linked pages
 - **Shopify / E-commerce Mode** - Skips individual product pages while keeping collections, blog articles, and core business pages
-- **AI-Powered Analysis** (optional) - Uses Claude API for smarter page importance scoring and business summary generation
+- **AI-Powered Analysis** (optional) - Uses Codex with your signed-in ChatGPT plan by default, with Claude API as a legacy option
 - **GUI Application** - Full desktop GUI built with CustomTkinter for easy point-and-click operation
 - **CLI Mode** - Command-line interface for scripting and automation
 - **Cancel Support** - Stop a scrape mid-run without losing already-collected data
 - **Content Extraction** - Cleans HTML to readable text, outputs consolidated Markdown files
-- **Cost Estimation** - Shows estimated Claude API costs before running, with hard spending limits
+- **Efficient AI Batching** - Uses one low-effort Codex classification pass over the strongest candidates instead of one call per sitemap URL
+- **Claude API Cost Controls** - Shows estimated costs and spending limits when the usage-billed Claude option is selected
 
 ## Installation
 
@@ -27,7 +28,8 @@ pip install -r requirements.txt
 - `requests` - HTTP client
 - `beautifulsoup4` - HTML parsing
 - `brotli` - Brotli decompression for compressed sitemaps
-- `anthropic` - Claude API (optional, for AI features)
+- Codex CLI signed in with ChatGPT - recommended for subscription-backed AI features
+- `anthropic` - optional, only for the usage-billed Claude API mode
 
 For the GUI, also install:
 
@@ -44,11 +46,12 @@ python scraper_gui.py
 ```
 
 1. Enter a website URL (e.g., `example.com`)
-2. Set target page count and toggle Claude API
+2. Set the target page count and choose Codex, Claude API, or AI off
 3. Enable **Shopify Mode** for e-commerce sites to skip product pages
 4. Click **Start Analysis & Preview**
-5. Review the scored page list in the preview dialog
-6. Click **Proceed with Scraping** or **Cancel Scrape** to stop mid-run
+5. Choose Top 10/custom, Top 100, Top 500, Core Pages Only, or Everything
+6. Review the scored page list in the preview dialog
+7. Click **Proceed with Scraping** or **Cancel Scrape** to stop mid-run
 
 ### CLI Mode
 
@@ -61,7 +64,7 @@ Follow the interactive prompts to:
 2. Confirm or correct the auto-detected site type
 3. Choose whether to skip product pages (for e-commerce sites)
 4. Set number of pages to scrape
-5. Optionally enable Claude API
+5. Choose Codex, Claude API, or AI off
 
 ### Programmatic Usage
 
@@ -71,7 +74,7 @@ from sitemap_scraper import SitemapScraper, find_sitemap_url, run_scraper
 sitemap_url = find_sitemap_url("example.com")
 scraper = SitemapScraper(
     sitemap_url,
-    use_claude_api=False,
+    ai_provider="codex",
     shopify_mode=True,
     skip_products=True
 )
@@ -93,7 +96,7 @@ This dramatically reduces scrape time on stores with thousands of products while
 ## Output
 
 - **Consolidated Markdown** - `domain_com_complete_content.md` with all scraped content
-- **Business Summary** - AI-generated executive summary (when Claude API is enabled)
+- **Business Summary** - AI-generated executive summary when Codex or Claude API is enabled
 - **Scraper Log** - `scraper.log` with detailed debug information
 
 ## Building the Desktop App
@@ -111,9 +114,12 @@ This creates a standalone `.exe` in the `dist/` folder with a desktop shortcut.
 |--------|---------|-------------|
 | `shopify_mode` | `False` | Enable e-commerce filtering |
 | `skip_products` | `True` | Skip individual product pages (requires shopify_mode) |
-| `use_claude_api` | `False` | Enable AI-powered scoring and summaries |
+| `ai_provider` | `none` in code; Codex in GUI | `codex`, `anthropic`, or `none` |
+| `ai_candidate_limit` | `60` | Maximum top heuristic candidates sent in one Codex classification batch |
+| `use_claude_api` | `False` | Backward-compatible switch for legacy callers |
 | Target pages | `10` | Number of top-scored pages to scrape |
 
 ## Environment Variables
 
-- `ANTHROPIC_API_KEY` - Required for Claude API features
+- Run `codex login` once to use your ChatGPT plan through Codex
+- `ANTHROPIC_API_KEY` - required only for the optional Claude API mode
