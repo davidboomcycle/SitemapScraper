@@ -2,7 +2,7 @@ from PIL import Image
 import os
 
 img_path = r"C:/Users/david/.gemini/antigravity/brain/8fa957d4-130b-4c8e-9216-cd1a7b347622/app_icon_v2_1764961930154.png"
-output_path = r"d:\GoogleDrive2025\CODEFILES\SitemapScraper\scraper_icon.ico"
+output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scraper_icon.ico")
 
 try:
     img = Image.open(img_path)

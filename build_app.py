@@ -12,7 +12,7 @@ ctk_path = os.path.dirname(customtkinter.__file__)
 sep = ';' if sys.platform == 'win32' else ':'
 
 # Version info
-version = "v1.7.7"
+version = "v1.8.1"
 app_name = f"SiteScraper_Boomcycle_{version}"
 exe_name = f"{app_name}.exe"
 
@@ -75,6 +75,16 @@ if os.path.exists(new_exe_on_desktop):
         print(f"🧹 Removed previously copied v1.7.7 EXE from desktop.")
     except Exception as e:
         print(f"⚠️ Could not remove v1.7.7 EXE: {e}")
+
+# Remove stale shortcuts so the desktop only presents the current build.
+for old_version in ("v1.7.6", "v1.7.7", "v1.8.0"):
+    old_shortcut = os.path.join(desktop_path, f"SiteScraper_Boomcycle_{old_version}.lnk")
+    if os.path.exists(old_shortcut):
+        try:
+            os.remove(old_shortcut)
+            print(f"Removed old {old_version} desktop shortcut.")
+        except Exception as e:
+            print(f"Could not remove old {old_version} shortcut: {e}")
 
 if os.path.exists(target_exe):
     if create_windows_shortcut(target_exe, shortcut_path, workspace_dir):
